@@ -5,7 +5,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from ease.core.paths import PROJECT_DIR
+from ease.core.paths import DATABASE_PATH
 from ease.vision import Box
 from .events import EggEvent
 
@@ -13,7 +13,7 @@ from .events import EggEvent
 class EggStore:
     MERGE_SECONDS = 5 * 60
 
-    def __init__(self, path: Path = PROJECT_DIR / "data" / "ease.db"):
+    def __init__(self, path: Path = DATABASE_PATH):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:

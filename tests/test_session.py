@@ -29,12 +29,30 @@ class SessionTest(unittest.TestCase):
         self.session.run(self.stop, saved)
         self.assertEqual(saved.call_args.args[0].png, b"good")
 
-    def test_persistent_error_stops(self):
+    def test_persistent_error_keeps_retrying_until_success(self):
+        self.camera.capture.side_effect = [ADBError("offline")] * 100 + [b"recovered"]
+        self.stop.wait.side_effect = [False] * 100 + [True]
+        on_frame = Mock()
+        failure = Mock()
+        self.session.run(self.stop, on_frame, on_failure=failure)
+        self.assertEqual(self.camera.capture.call_count, 101)
+        self.assertEqual([c.args[0] for c in failure.call_args_list], [1, 3])
+        self.assertEqual(on_frame.call_args.args[0].png, b"recovered")
+        self.assertLessEqual(self.session.log.warning.call_count, 2)
+
+    def test_frame_processing_error_does_not_stop_capture(self):
+        self.stop.wait.side_effect = [False, True]
+        callback = Mock(side_effect=[RuntimeError("bad frame"), None])
+        self.session.run(self.stop, callback)
+        self.assertEqual(callback.call_count, 2)
+        self.session.log.exception.assert_called_once()
+
+    def test_stop_interrupts_retry(self):
         self.camera.capture.side_effect = ADBError("offline")
-        self.stop.wait.return_value = False
-        with self.assertRaisesRegex(ADBError, "连续 3 次"):
-            self.session.run(self.stop)
-        self.assertEqual(self.camera.capture.call_count, 3)
+        self.stop.wait.return_value = True
+        self.session.run(self.stop)
+        self.stop.wait.assert_called_once_with(2.5)
+        self.assertEqual(self.camera.capture.call_count, 1)
 
     def test_only_latest_five_frames_in_memory(self):
         self.camera.capture.side_effect = [bytes([n]) for n in range(9)]

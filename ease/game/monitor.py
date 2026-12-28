@@ -70,11 +70,11 @@ class GameMonitor:
         if not self.lost:
             self.lost = True
             self._dispatch(hooks.on_disconnect, event)
-        message = event.detail if event.reason == "home_missing" else "采集中断 · 连续 3 次失败"
+        message = event.detail if event.reason == "home_missing" else "截图连续失败 · 自动重试中"
         return self._publish(Update("lost", message))
 
     def capture_failed(self, detail: str):
-        """已连接的采集任务因持续失败而退出。"""
+        """持续失败时通知一次，采集任务继续等待设备。"""
         return self._lost(DisconnectEvent(datetime.now().astimezone(), self.device,
                                           "capture_failed", detail, None))
 

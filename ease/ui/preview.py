@@ -4,7 +4,7 @@ import math
 import tkinter as tk
 
 from ease.capture import FrameBuffer
-from .widgets import ACCENT, BORDER, INK, MUTED, NAVY, WHITE, card, label
+from .widgets import ACCENT, BORDER, INK, MUTED, NAVY, WHITE, button, card, label
 
 
 def fit(image, width, height):
@@ -13,7 +13,7 @@ def fit(image, width, height):
 
 
 class Preview:
-    def __init__(self, parent, history: FrameBuffer):
+    def __init__(self, parent, history: FrameBuffer, save_snapshot):
         self.history = history
         self.selected = None
         self.follow_latest = True
@@ -39,6 +39,9 @@ class Preview:
         header = tk.Frame(strip, bg=WHITE)
         header.pack(fill="x", padx=18, pady=(14, 10))
         label(header, "最近截图", size=17, bold=True).pack(side="left")
+        self.snapshot = button(header, "保存最近 5 帧", save_snapshot)
+        self.snapshot.pack(side="right", padx=(14, 0))
+        self.snapshot.config(state="disabled")
         self.latest = label(header, "回到最新", color=ACCENT, cursor="hand2", bold=True)
         self.latest.pack(side="right")
         self.latest.bind("<Button-1>", lambda _: self._select(0))
@@ -73,7 +76,7 @@ class Preview:
             self.stage.create_image(w // 2, h // 2, image=self.scaled)
         else:
             self.stage.create_text(w // 2, h // 2, fill="#adbed2",
-                                   text="图片无法读取" if self.frames else "连接手机后，点击「开始采集」")
+                                   text="图片无法读取" if self.frames else "等待首帧 · 请连接手机并允许 USB 调试")
 
     def _select(self, index):
         if index < len(self.frames):

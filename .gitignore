@@ -11,3 +11,5 @@ data/
 
 .idea/
 *.bak
+
+EASE-*.csv

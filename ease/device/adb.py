@@ -43,11 +43,15 @@ class ADBClient:
                 result.append((fields[0], fields[1].strip()))
         return result
 
-    def connect(self, serial: str | None = None) -> ADBDevice:
+    def connect(self, serial: str | None = None, *, first_ready: bool = False) -> ADBDevice:
         """选择一台已授权的手机，确认连接后返回绑定序列号的设备。"""
         found = self.devices()
         if serial is not None:
             found = [(name, state) for name, state in found if name == serial]
+        elif first_ready and found:
+            # 沿用 adb devices 的顺序。没有就绪设备时保留第一台的具体错误。
+            ready = next((item for item in found if item[1] == "device"), found[0])
+            found = [ready]
         if not found:
             target = f"设备 {serial}" if serial else "设备"
             raise ADBError(f"未发现{target}，请检查 USB 数据线和手机的 USB 调试设置")

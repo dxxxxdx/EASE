@@ -1,7 +1,12 @@
 """管理台顶部的游戏状态和累计播报统计。"""
 
 import tkinter as tk
-from tkinter import ttk
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+from ease.game.csv_export import KINDS, export_csv
 
 from .widgets import ACCENT, BORDER, INK, MUTED, WHITE, button, card, label
 
@@ -12,6 +17,8 @@ class RecordsPanel:
     def __init__(self, parent, store):
         self.store = store
         self.popup = None
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ease-csv")
+        self._export = None
         self.bar = card(parent)
         self.bar.pack(fill="x", padx=22, pady=(14, 0))
         self.indicator = label(self.bar, "●  游戏状态待检测", bold=True, color=MUTED,
@@ -40,6 +47,40 @@ class RecordsPanel:
             for values in self.store.recent(notices=self.kind.current() == 1):
                 self.rows.insert("", "end", values=values)
 
+    def _choose_export(self):
+        btn = self.export_button
+        self.export_menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+
+    def _save_csv(self, kind):
+        name = KINDS[kind]
+        filename = filedialog.asksaveasfilename(
+            parent=self.popup, title=f"导出{name} · 全部时间", initialdir=str(Path.home()),
+            initialfile=f"EASE-{name}-{datetime.now():%Y%m%d-%H%M%S}.csv",
+            defaultextension=".csv", filetypes=[("CSV 文件", "*.csv")], confirmoverwrite=True)
+        if not filename:
+            return
+        path = Path(filename)
+        self.export_button.config(state="disabled", text="正在导出…")
+        self._export = self._executor.submit(export_csv, self.store.path, path,
+                                             kind=kind, overwrite=True)
+        self.bar.after(100, self._finish_export, path)
+
+    def _finish_export(self, path):
+        if not self._export.done():
+            self.bar.after(100, self._finish_export, path)
+            return
+        job, self._export = self._export, None
+        parent = self.bar.winfo_toplevel()
+        if self.popup.winfo_exists():
+            self.export_button.config(state="normal", text="导出 CSV ▾")
+            parent = self.popup
+        try:
+            count = job.result()
+        except Exception as exc:
+            messagebox.showerror("CSV 导出失败", str(exc), parent=parent)
+        else:
+            messagebox.showinfo("CSV 导出完成", f"已导出 {count} 条记录。\n{path}", parent=parent)
+
     def open(self):
         if self.popup and self.popup.winfo_exists():
             self.popup.lift()
@@ -56,7 +97,14 @@ class RecordsPanel:
         self.kind.current(0)
         self.kind.pack(side="left")
         self.kind.bind("<<ComboboxSelected>>", lambda _: self.refresh())
-        label(bar, "最近 300 条  ·  以原图左上角为原点，记录整行文字框的左上角和右下角",
+        self.export_button = button(bar, "导出 CSV ▾", self._choose_export, primary=True)
+        self.export_button.pack(side="right")
+        self.export_menu = tk.Menu(top, tearoff=False)
+        for kind, name in KINDS.items():
+            self.export_menu.add_command(label=name, command=lambda k=kind: self._save_csv(k))
+        if self._export is not None:
+            self.export_button.config(state="disabled", text="正在导出…")
+        label(bar, "列表显示最近 300 条，CSV 导出完整历史",
               color=MUTED, size=13).pack(side="left", padx=14)
         area = tk.Frame(top, bg=WHITE)
         area.pack(fill="both", expand=True, padx=16, pady=(0, 16))
