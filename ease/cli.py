@@ -2,20 +2,23 @@
 
 import argparse
 import sqlite3
+import subprocess
 import sys
 from threading import Event
 from pathlib import Path
 
 from .capture import ScreenshotService
 from .core.logger import get_logger
-from .core.paths import DATABASE_PATH
+from .core.paths import DATABASE_PATH, PROJECT_DIR
 from .game.csv_export import KINDS, export_csv
-from .device import ADBClient, ADBError
+from .device import ADBClient
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="EASE 手机连接与截图工具。无参数时启动 Tk 管理台。")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("collector", help="启动无桌面采集进程，由 systemd 托管")
+    commands.add_parser("gui", help="仅运行管理台，连接已有采集服务")
     commands.add_parser("devices", help="列出设备及授权状态")
     for name, help_text in [("connect", "检查 USB 连接"), ("screenshot", "持续采集首台可用设备，断开后自动重连")]:
         command = commands.add_parser(name, help=help_text)
@@ -33,10 +36,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     if len(sys.argv) == 1:
-        from .ui.dashboard import launch
-        return launch()
+        return subprocess.call(["bash", str(PROJECT_DIR / "start.sh")])
 
     args = build_parser().parse_args()
+    if args.command == "gui":
+        from .ui.dashboard import launch
+        return launch()
+    if args.command == "collector":
+        from .daemon.server import run
+        try:
+            return run()
+        except RuntimeError as exc:
+            print(exc, file=sys.stderr)
+            return 1
     if args.command == "export":
         try:
             count = export_csv(DATABASE_PATH, args.output, kind=args.kind)
@@ -84,7 +96,9 @@ def main() -> int:
         if args.command == "screenshot" and not args.once:
             from .game.live import run_live
             from .game.store import EggStore
-            run_live(adb, EggStore(), log, Event(), serial=args.serial)
+            from .daemon.ipc import endpoint, single_collector
+            with single_collector(endpoint()):
+                run_live(adb, EggStore(), log, Event(), serial=args.serial)
             return 0
 
         device = adb.connect(args.serial)
@@ -100,6 +114,6 @@ def main() -> int:
     except KeyboardInterrupt:
         log.info("已停止")
         return 0
-    except (ADBError, OSError, ValueError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         log.error("%s 失败，%s", args.command, exc)
         return 1

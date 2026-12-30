@@ -1,23 +1,20 @@
-"""单设备管理台。后台线程处理 ADB，主线程只更新 Tk。"""
+"""Tk 管理台通过本机接口查看和控制独立的采集服务。"""
 
 import logging
 import os
 import queue
 import tkinter as tk
+from datetime import datetime
 from logging.handlers import QueueHandler
-from threading import Event, Thread
+from threading import Thread
 from tkinter import ttk
 
-from ease.capture import (
-    DEFAULT_INTERVAL, DEFAULT_KEEP, Frame, FrameBuffer, ScreenshotHistory, ScreenshotService,
-)
+from ease.capture import DEFAULT_INTERVAL, DEFAULT_KEEP
 from ease.capture.snapshot import save_snapshot
-from ease.core.logger import get_logger
-from ease.core.filtered import get_filter_logger
-from ease.device import ADBClient, ADBError, BatteryReader
-from ease.game.live import run_live
-from ease.game.monitor import GameMonitor
-from ease.game.store import EggStore
+from ease.core.paths import SCREENSHOT_DIR
+from ease.device import BatteryReading
+from ease.game.store import EggReader
+from .connection import Connection
 from .battery import BatteryPanel
 from .records import RecordsPanel
 from .preview import Preview
@@ -25,20 +22,16 @@ from .widgets import ACCENT, BORDER, CANVAS, INK, MUTED, NAVY, WHITE, button, ca
 
 
 class Dashboard:
-    def __init__(self, root, client, history, log, store=None, filter_logger=None):
+    def __init__(self, root, store=None):
         self.root = root
-        self.client = client
-        self.history = history
-        self.log = log
-        self.filter_logger = filter_logger or get_filter_logger()
         self.events = queue.SimpleQueue()
-        self.handler = QueueHandler(self.events)
-        self.log.addHandler(self.handler)
-        self.stop = Event()
-        self.busy = False
-        self.saving = False
-        self.closing = False
-        self.device = None
+        self.connection = Connection(self.events)
+        self.log = logging.Logger("ease.dashboard")
+        self.log.addHandler(QueueHandler(self.events))
+        self.closing = self.saving = self.connected = False
+        self.mode = None
+        self.pending = False
+        self.settings = self.version = self.scan_id = None
         self.serials = []
 
         root.title("EASE  ·  挂机管理台")
@@ -54,7 +47,7 @@ class Dashboard:
             style.map(widget, fieldbackground=[("disabled", CANVAS), ("readonly", WHITE)],
                       foreground=[("disabled", MUTED)], bordercolor=[("focus", ACCENT)])
         self._header()
-        self.store = store or EggStore()
+        self.store = store or EggReader()
         self.records = RecordsPanel(root, self.store)
         body = tk.Frame(root, bg=CANVAS)
         body.pack(fill="both", expand=True, padx=22, pady=14)
@@ -62,15 +55,13 @@ class Dashboard:
         body.columnconfigure(1, minsize=334)
         body.rowconfigure(0, weight=1)
         body.rowconfigure(1, minsize=190)
-        self.frames = FrameBuffer()
-        self.preview = Preview(body, self.frames, self._snapshot)
+        self.preview = Preview(body, self._snapshot)
         self._controls(body)
         self._log_view(body)
-        self._enable_controls()
-        root.after(80, self._refresh)
+        self._offline()
+        self.preview.refresh()
         root.after(60, self._drain)
-        self.log.info("管理台就绪，自动等待首台可用的 ADB 设备")
-        self.start("capture")
+        self.connection.start()
 
     def _header(self):
         header = tk.Frame(self.root, bg=NAVY)
@@ -157,64 +148,59 @@ class Dashboard:
         self.text.config(state="disabled")
 
     def _unbind(self):
-        self.battery.show(None)
-        self.device = None
-        self.records.status("游戏状态待检测")
-        self.hint.config(text="请连接选中的设备")
-        self._enable_controls()
+        self.hint.config(text="点击开始采集，后台将使用所选设备")
 
-    def _enable_controls(self, mode=None):
-        self.busy = mode is not None
-        state = "disabled" if self.busy else "normal"
+    def _controls_state(self, mode):
+        self.mode = mode
+        idle = self.connected and mode is None
         for widget in [self.scan, self.connect, self.once, *self.fields]:
-            widget.config(state=state)
-        self.selector.config(state="disabled" if self.busy else "readonly")
+            widget.config(state="normal" if idle else "disabled")
+        self.selector.config(state="readonly" if idle else "disabled")
         running = mode == "capture"
         self.start_button.config(text="停止采集" if running else "开始采集",
-                                 state="normal" if running else state,
+                                 state="normal" if running or idle else "disabled",
                                  bg="#b44138" if running else ACCENT)
-        if mode:
-            status = {"capture": "采集中", "scan": "正在刷新", "connect": "正在连接",
-                      "once": "正在截图", "stopping": "正在停止"}[mode]
-        else:
-            status = "已连接" if self.device else "未连接"
-        self.status.config(text="●  " + status, fg="#75ead1" if self.device or mode else "#bdccdf")
-        self.connect.config(text="重新检查连接" if self.device else "连接设备")
+
+    def _offline(self):
+        self.connected = False
+        self._controls_state(None)
+        self.status.config(text="●  后台未连接", fg="#ffd88a")
+        self.records.status("等待采集服务", "unknown")
+        self.battery.show(None)
+        self.hint.config(text="正在连接后台。若服务已停止，请运行 ./start.sh collector")
+
+    def _submit(self, command, **options):
+        self.pending = True
+        self._controls_state("pending")
+        self.connection.submit(command, **options)
 
     def toggle(self):
-        if self.busy:
-            self.stop.set()
-            self._enable_controls("stopping")
+        if self.mode == "capture":
+            self._submit("pause")
         else:
             self.start("capture")
 
     def start(self, mode):
-        if self.busy or self.closing:
+        if not self.connected or self.mode is not None or self.closing:
             return
-        interval, keep = DEFAULT_INTERVAL, DEFAULT_KEEP
-        if mode in ("capture", "once"):
-            try:
-                interval = float(self.fields[0].get())
-                keep = int(self.fields[1].get())
-                if not 0.1 <= interval <= 86400 or keep < 1:
-                    raise ValueError
-            except ValueError:
-                self.log.error("请填写 0.1–86400 秒的间隔和正整数保留张数")
-                return
-            self.preview.follow_latest = True
+        try:
+            interval = float(self.fields[0].get())
+            keep = int(self.fields[1].get())
+            if not 0.1 <= interval <= 86400 or keep < 1:
+                raise ValueError
+        except ValueError:
+            self.log.error("请填写 0.1–86400 秒的间隔和正整数保留张数")
+            return
         index = self.selector.current()
         serial = self.serials[index - 1] if index > 0 else None
-        self.stop.clear()
-        self.battery.show(None)
-        self.records.status("正在检测游戏" if mode in ("capture", "once") else "游戏状态待检测")
-        self._enable_controls(mode)
-        Thread(target=self._work, args=(mode, serial, interval, keep), daemon=True).start()
+        self.preview.follow_latest = True
+        self._submit(mode, serial=serial, interval=interval, keep=keep)
 
     def _snapshot(self):
         if self.saving or self.closing:
             return
         # 先在按钮回调中取得不可变帧的引用，磁盘变慢也不会改变这组截图。
-        frames = self.frames.recent()[:5]
+        frames = self.preview.frames[:5]
         if not frames:
             self.log.info("还没有可保存的截图")
             return
@@ -223,7 +209,7 @@ class Dashboard:
 
         def write():
             try:
-                directory = save_snapshot(frames, self.history.directory)
+                directory = save_snapshot(frames, SCREENSHOT_DIR)
                 self.log.info("快照已保存 %d 张 · %s", len(frames), directory)
             except OSError as exc:
                 self.log.error("快照保存失败，%s", exc)
@@ -232,75 +218,66 @@ class Dashboard:
 
         Thread(target=write, name="ease-snapshot", daemon=False).start()
 
-    def _work(self, mode, serial, interval, keep):
-        battery = None
+    def _sync_settings(self, data):
+        scan_id = data["pid"], data["scan_id"]
+        settings = data["pid"], data["interval"], data["keep"], data["serial"]
+        if self.settings != settings:
+            for field, value in zip(self.fields, settings[1:3]):
+                field.config(state="normal")
+                field.delete(0, "end")
+                field.insert(0, str(value))
+        if self.scan_id != scan_id or self.settings != settings:
+            values = ["自动 · 首台可用"]
+            self.serials = []
+            for serial, state in data["devices"]:
+                self.serials.append(serial)
+                values.append(f"{serial}  ·  {state}")
+            serial = data["serial"]
+            if serial and serial not in self.serials:
+                self.serials.append(serial)
+                values.append(serial)
+            self.selector["values"] = values
+            self.selector.current(self.serials.index(serial) + 1 if serial else 0)
+            self.scan_id, self.settings = scan_id, settings
 
-        def waiting(detail):
-            nonlocal battery
-            battery = None
-            self.events.put(("waiting", detail))
-
-        def update_battery(device):
-            nonlocal battery
-            if battery is None or battery.device.serial != device.serial:
-                self.events.put(("device", device))
-                battery = BatteryReader(device)
-            if not self.stop.is_set():
-                reading = battery.poll()
-                if reading is not None:
-                    self.events.put(("battery", reading))
-
-        def on_frame(device, frame):
-            self.events.put(("frame", None))
-            update_battery(device)
-
-        def notify(update):
-            self.events.put(("game", update))
-
-        try:
-            if mode == "scan":
-                self.events.put(("devices", self.client.devices()))
-                return
-            if mode == "capture":
-                run_live(self.client, self.store, self.log, self.stop, serial=serial,
-                         interval=interval, keep=keep, buffer=self.frames,
-                         filter_logger=self.filter_logger, notify=notify,
-                         on_frame=on_frame, on_wait=waiting)
-                return
-
-            device = self.client.connect(serial, first_ready=True)
-            self.log.info("已连接 %s", device.serial)
-            if mode == "connect":
-                update_battery(device)
-                return
-            if self.stop.is_set():
-                return
-            path = ScreenshotService(device, self.history.directory, keep).save()
-            self.log.info("截图已保存到 %s", path.name)
-            frame = Frame.load(path)
-            self.frames.push(frame, keep)
-            on_frame(device, frame)
-            monitor = GameMonitor(device.serial, self.store, self.log,
-                                  filter_logger=self.filter_logger, notify=notify)
-            monitor.process(frame)
-        except ADBError as exc:
-            self.events.put(("device", None))
-            self.events.put(("unknown", "设备不可用"))
-            self.log.error("%s", exc)
-        except Exception:
-            self.events.put(("unknown", "采集异常，请检查日志"))
-            self.log.exception("采集操作失败")
-        finally:
-            self.events.put(("done", mode))
-
-    def _refresh(self):
-        try:
-            self.preview.refresh()
-        except OSError as exc:
-            self.log.error("读取截图目录失败，%s", exc)
+    def _apply(self, data, frames):
+        self.connected = True
+        self._sync_settings(data)
+        mode = data["mode"]
+        self._controls_state("pending" if self.pending else mode)
+        device = data["device"]
+        waiting = data["waiting"]
+        state = {"scan": "正在刷新", "connect": "正在连接", "once": "正在截图",
+                 "stopping": "正在停止", None: "采集已暂停"}.get(mode, "采集中")
+        if mode == "capture" and (waiting or not device):
+            state = "等待设备"
+        self.status.config(text=f"●  {state}", fg="#ffd88a" if waiting else "#75ead1")
+        if waiting:
+            hint = f"{waiting[:68]} · 后台自动重试中"
+        elif mode == "capture":
+            hint = f"{device or '连接中'} · 关闭窗口后后台继续采集"
+        else:
+            hint = "当前设备 " + device if device else "可选择设备并开始采集"
+        self.hint.config(text=hint)
+        battery = data["battery"]
+        if battery:
+            battery["time"] = datetime.fromisoformat(battery["time"])
+        self.battery.show(BatteryReading(**battery) if battery else None)
+        self.records.status(*data["game"])
+        version = data["pid"], data["records"]
+        if version != self.version:
+            self.records.refresh()
+            self.version = version
+        if frames != self.preview.frames:
+            self.preview.refresh(frames)
+        if not self.saving:
+            self.preview.snapshot.config(state="normal" if frames else "disabled")
+        for _, created, level, text in data["logs"]:
+            record = logging.LogRecord("ease", level, "", 0, text, (), None)
+            record.created = created
+            self._show_log(record)
 
     def _drain(self):
-        refresh = False
         while not self.events.empty():
             event = self.events.get_nowait()
             if isinstance(event, logging.LogRecord):
@@ -312,65 +289,32 @@ class Dashboard:
                 self.root.lift()
             elif key == "shutdown":
                 self.close()
-            elif key == "devices":
-                self.device = None
-                self.hint.config(text="请选择设备" if value else "未发现设备，请检查 USB 连接")
-                self.serials = [serial for serial, _ in value]
-                self.selector["values"] = ["自动 · 首台可用", *[f"{s}  ·  {state}" for s, state in value]]
-                self.selector.current(0)
-                self.log.info("发现 %d 台设备", len(value))
-            elif key == "waiting" and not self.stop.is_set():
-                self.device = None
-                self.battery.show(None)
-                self.status.config(text="●  等待设备", fg="#ffd88a")
-                self.hint.config(text=f"{value[:68]} · 自动重试中")
-                self.records.status("等待有效截图", "pending")
-            elif key == "device":
-                self.device = value
-                if value:
-                    self.hint.config(text=f"当前设备  {value.serial} · 定时采集仅存内存")
-                else:
-                    self.battery.show(None)
-                    self.hint.config(text="连接异常，请检查下方日志")
-            elif key == "battery":
-                self.battery.show(value)
+            elif key in ("state", "ack"):
+                if key == "ack":
+                    self.pending = False
+                self._apply(*value)
+            elif key == "offline":
+                self.pending = False
+                self._offline()
+            elif key == "error":
+                self.pending = False
+                self.log.error("%s", value)
             elif key == "snapshot_done":
                 self.saving = False
                 self.preview.snapshot.config(state="normal", text="保存最近 5 帧")
-            elif key == "frame":
-                if not self.saving:
-                    self.preview.snapshot.config(state="normal")
-                if not self.stop.is_set():
-                    self.status.config(text="●  采集中", fg="#75ead1")
-                refresh = True
-            elif key == "game":
-                self.records.status(value.message, value.state)
-                if value.new_events:
-                    self.records.refresh()
-            elif key == "unknown":
-                self.records.status(value)
-            elif key == "done":
-                if value == "capture" and self.stop.is_set():
-                    self.records.status("监测已停止")
-                    self.hint.config(text="已停止，可保存缓存或重新开始采集")
-                self._enable_controls()
-        if self.closing and not self.busy and not self.saving:
-            self.log.removeHandler(self.handler)
+        if self.closing and not self.saving:
             self.root.destroy()
             return
-        if refresh:
-            self._refresh()
         self.root.after(60, self._drain)
 
     def close(self):
         self.closing = True
-        self.stop.set()
-        self._enable_controls("stopping" if self.busy else None)
+        self.connection.close()
 
 
 def launch() -> int:
     root = tk.Tk()
-    dashboard = Dashboard(root, ADBClient(), ScreenshotHistory(), get_logger())
+    dashboard = Dashboard(root)
     if os.environ.get("EASE_SYSTEMD") == "1" and os.environ.get("NOTIFY_SOCKET"):
         from .service import attach
         attach(root, dashboard.events)

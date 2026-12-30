@@ -10,11 +10,42 @@ from ease.vision import Box
 from .events import EggEvent
 
 
-class EggStore:
-    MERGE_SECONDS = 5 * 60
+class EggReader:
+    """管理台只查询已有历史，创建表和迁移均由采集端负责。"""
 
     def __init__(self, path: Path = DATABASE_PATH):
         self.path = path
+
+    def _read(self):
+        return sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
+
+    def totals(self) -> dict[str, int]:
+        if not self.path.exists():
+            return {}
+        with closing(self._read()) as db:
+            return dict(db.execute("SELECT egg, count(*) FROM egg_events WHERE is_notice=0 GROUP BY egg"))
+
+    def recent(self, limit=300, *, notices=False):
+        if not self.path.exists():
+            return []
+        with closing(self._read()) as db:
+            rows = db.execute("""
+                SELECT first_seen, egg, region, confidence, raw_text, device, x1,y1,x2,y2,width,height
+                FROM egg_events WHERE is_notice=? ORDER BY first_seen DESC, id DESC LIMIT ?
+            """, (notices, limit))
+            return [
+                (datetime.fromtimestamp(t).strftime("%F %T"), egg, region, f"{score:.1%}",
+                 str(Box(x1, y1, x2, y2)) if x1 is not None else "—",
+                 f"{w} × {h}" if w else "—", text, device)
+                for t, egg, region, score, text, device, x1, y1, x2, y2, w, h in rows
+            ]
+
+
+class EggStore(EggReader):
+    MERGE_SECONDS = 5 * 60
+
+    def __init__(self, path: Path = DATABASE_PATH):
+        super().__init__(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.execute("""CREATE TABLE IF NOT EXISTS egg_events (
@@ -81,20 +112,3 @@ class EggStore:
                     """, (t, t, *key, event.text, event.confidence, frame, *box, *event.size))
                     added[i] = True
         return added
-
-    def totals(self) -> dict[str, int]:
-        with closing(sqlite3.connect(self.path)) as db:
-            return dict(db.execute("SELECT egg, count(*) FROM egg_events WHERE is_notice=0 GROUP BY egg"))
-
-    def recent(self, limit=300, *, notices=False):
-        with closing(sqlite3.connect(self.path)) as db:
-            rows = db.execute("""
-                SELECT first_seen, egg, region, confidence, raw_text, device, x1,y1,x2,y2,width,height
-                FROM egg_events WHERE is_notice=? ORDER BY first_seen DESC, id DESC LIMIT ?
-            """, (notices, limit))
-            return [
-                (datetime.fromtimestamp(t).strftime("%F %T"), egg, region, f"{score:.1%}",
-                 str(Box(x1, y1, x2, y2)) if x1 is not None else "—",
-                 f"{w} × {h}" if w else "—", text, device)
-                for t, egg, region, score, text, device, x1, y1, x2, y2, w, h in rows
-            ]

@@ -3,7 +3,6 @@
 import math
 import tkinter as tk
 
-from ease.capture import FrameBuffer
 from .widgets import ACCENT, BORDER, INK, MUTED, NAVY, WHITE, button, card, label
 
 
@@ -13,8 +12,7 @@ def fit(image, width, height):
 
 
 class Preview:
-    def __init__(self, parent, history: FrameBuffer, save_snapshot):
-        self.history = history
+    def __init__(self, parent, save_snapshot):
         self.selected = None
         self.follow_latest = True
         self.original = None
@@ -84,8 +82,9 @@ class Preview:
             self.selected = self.frames[index]
             self.refresh()
 
-    def refresh(self):
-        frames = self.history.recent()[:5]
+    def refresh(self, frames=None):
+        if frames is None:
+            frames = self.frames
         self.frames = frames
         if self.selected not in frames:
             self.follow_latest = True
